@@ -1,0 +1,7 @@
+{
+  "name": "context-meter",
+  "version": "0.1.0",
+  "description": "Always-visible context window readout in the prompt footer; click it for the /context breakdown.",
+  "author": { "name": "Jacob Zirbel" },
+  "types": "./types/index.d.ts"
+}
