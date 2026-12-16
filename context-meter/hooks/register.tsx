@@ -98,7 +98,7 @@ async function arm($: EngineInterface, c: MeterCache | null): Promise<void> {
   await update($, now, () => t)
   if (c?.expiresAt == null || c.expiresAt <= t) return
   const until = c.expiresAt
-  ticker = $.clock.every(1000, () => {
+  ticker = $.clock.every(60 * 1000, () => {
     void $.clock.now().then(async t => {
       await update($, now, () => t)
       if (t >= until) {
