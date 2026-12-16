@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { Meter } from '../types'
+import type { Meter, MeterCache } from '../types'
 
 // Read-only: everything here comes from $.session.usage(). No network
 // ("summary" estimates locally; "full" would call the token-count API),
@@ -12,7 +12,14 @@ const TITLE = 'Context usage'
 const AMBER_AT = 10
 const RED_AT = 25
 
+const CACHE_AMBER_MS = 60_000
+
 const meter = atom({ plugin: 'context-meter', key: 'meter' } as const, null)
+// The clock the countdown draws against, ticked once a second while the cache is warm.
+const now = atom({ plugin: 'context-meter', key: 'now' } as const, 0)
+
+// Module-scope: a reload starts it over, and session.start re-arms it.
+let ticker: Timer | undefined
 
 export function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
@@ -27,6 +34,31 @@ export function readout(m: Meter | null): string {
   return m.costUsd === null ? base : `${base} · ${formatCost(m.costUsd, m.costApprox)}`
 }
 
+/** Milliseconds until the cache lapses; 0 once it has, null when there is nothing to count. */
+export function cacheLeft(c: MeterCache | null, at: number): number | null {
+  if (c === null || c.expiresAt === null) return null
+  return Math.max(0, c.expiresAt - at)
+}
+
+export function formatLeft(ms: number): string {
+  const s = Math.ceil(ms / 1000)
+  if (s >= 3600) return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}`
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
+
+export function cacheLabel(c: MeterCache | null, at: number): string | null {
+  const left = cacheLeft(c, at)
+  if (left === null) return null
+  return left === 0 ? 'cache cold' : `cache ${formatLeft(left)}`
+}
+
+export function cacheColor(c: MeterCache | null, at: number): 'warning' | 'error' | undefined {
+  const left = cacheLeft(c, at)
+  if (left === null) return undefined
+  if (left === 0) return 'error'
+  return left <= CACHE_AMBER_MS ? 'warning' : undefined
+}
+
 export function formatCost(usd: number, approx = false): string {
   const s = usd < 10 ? usd.toFixed(2) : usd < 100 ? usd.toFixed(1) : String(Math.round(usd))
   return `~$${s}${approx ? '+' : ''}`
@@ -38,7 +70,7 @@ export function colorFor(percent: number | null): 'warning' | 'error' | undefine
 }
 
 async function refresh($: EngineInterface): Promise<void> {
-  const { context, cost } = await $.session.usage({ breakdown: 'summary' })
+  const { context, cost, promptCache } = await $.session.usage({ breakdown: 'summary' })
   const b = context.breakdown
   const next: Meter = {
     tokens: context.tokens ?? null,
@@ -49,8 +81,39 @@ async function refresh($: EngineInterface): Promise<void> {
     breakdownMax: b?.rawMaxTokens ?? null,
     costUsd: cost?.usd ?? null,
     costApprox: cost?.hasUnknownPrice === true,
+    cache: promptCache
+      ? { expiresAt: promptCache.expiresAt ?? null, ttl: promptCache.ttl, recacheTokens: promptCache.recacheTokens ?? null }
+      : null,
   }
   await update($, meter, () => next)
+  await arm($, next.cache)
+}
+
+// Ticks the countdown once a second until the cache lapses, then stops: a cold
+// cache has nothing left to count, and the next request re-arms it.
+async function arm($: EngineInterface, c: MeterCache | null): Promise<void> {
+  ticker?.cancel()
+  ticker = undefined
+  const t = await $.clock.now()
+  await update($, now, () => t)
+  if (c?.expiresAt == null || c.expiresAt <= t) return
+  const until = c.expiresAt
+  ticker = $.clock.every(1000, () => {
+    void $.clock.now().then(async t => {
+      await update($, now, () => t)
+      if (t >= until) {
+        ticker?.cancel()
+        ticker = undefined
+      }
+    })
+  })
+}
+
+function cacheSentence(c: MeterCache, at: number): string {
+  const left = cacheLeft(c, at)
+  if (left === null) return `Nothing cached (TTL ${c.ttl}).`
+  if (left === 0) return `Expired. The next request writes it again (TTL ${c.ttl}).`
+  return `Expires in ${formatLeft(left)} unless a request reads it first (TTL ${c.ttl}).`
 }
 
 function share(tokens: number, of: number | null): string {
@@ -70,7 +133,7 @@ export const register: Register = on => {
 
   // Fires after each main-thread turn (and on rate-limit moves).
   on('session.measure', async ($, e, next) => {
-    if (e.changed.includes('context') || e.changed.includes('cost')) await refresh($)
+    if (e.changed.includes('context') || e.changed.includes('cost') || e.changed.includes('promptCache')) await refresh($)
 
     return next(e)
   })
@@ -91,10 +154,13 @@ export const register: Register = on => {
   // The prompt footer's mode labels: the engine's modes are kept, the readout follows them.
   on('ui.render', { component: 'SessionMode' }, async ($, e) => {
     const m = await read($, meter)
+    const at = await read($, now)
     const modes = e.props.modes
 
     const { Box, Text, Button } = $.ui.resolve(e)
     const color = colorFor(m?.percent ?? null)
+    const cache = m === null ? null : cacheLabel(m.cache, at)
+    const cColor = m === null ? undefined : cacheColor(m.cache, at)
 
     return (
       <Box key="context-meter" gap={1}>
@@ -104,12 +170,20 @@ export const register: Register = on => {
             {readout(m)}
           </Text>
         </Button>
+        {cache !== null && (
+          <Box key="context-meter-cache">
+            <Text color={cColor} dimColor={cColor === undefined}>
+              · {cache}
+            </Text>
+          </Box>
+        )}
       </Box>
     )
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const m = await read($, meter)
+    const at = await read($, now)
     const { Box, Text } = $.ui.resolve(e)
 
     if (m === null) return <Text dimColor>No usage measured yet.</Text>
@@ -131,6 +205,16 @@ export const register: Register = on => {
           <Text dimColor>
             Session cost {formatCost(m.costUsd, m.costApprox)}: a local list-price estimate, not the bill (on a
             subscription, nothing is charged per dollar).
+          </Text>
+        )}
+        {m.cache !== null && <Text> </Text>}
+        {m.cache !== null && <Text bold>Prompt cache</Text>}
+        {m.cache !== null && (
+          <Text color={cacheColor(m.cache, at)}>{cacheSentence(m.cache, at)}</Text>
+        )}
+        {m.cache !== null && m.cache.recacheTokens !== null && (
+          <Text dimColor>
+            Re-caching after it lapses writes ~{formatTokens(m.cache.recacheTokens)} tokens again.
           </Text>
         )}
         <Text> </Text>

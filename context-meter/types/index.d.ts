@@ -6,6 +6,14 @@ export type MeterCategory = {
 
 export type MeterMemoryFile = { path: string; tokens: number }
 
+export type MeterCache = {
+  /** When the prompt cache lapses unless a request reads it first ($.clock.now() ms); null when nothing is cached. */
+  expiresAt: number | null
+  ttl: '5m' | '1h'
+  /** Tokens the next request writes again if the cache has gone cold. */
+  recacheTokens: number | null
+}
+
 export type Meter = {
   /** Input tokens of the last API response; null before the first one. */
   tokens: number | null
@@ -20,10 +28,12 @@ export type Meter = {
   costUsd: number | null
   /** True when some model had no known price and was priced at another's rates. */
   costApprox: boolean
+  /** The main conversation's prompt cache; null before the first response. */
+  cache: MeterCache | null
 }
 
 declare module 'claude-code' {
   interface PluginState {
-    'context-meter': { meter: Meter | null }
+    'context-meter': { meter: Meter | null; now: number }
   }
 }

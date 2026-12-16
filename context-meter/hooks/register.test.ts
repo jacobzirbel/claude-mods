@@ -1,9 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 import type { SessionUsage } from 'claude-code'
 
-import { colorFor, formatTokens, readout } from './register'
+import { cacheColor, cacheLabel, colorFor, formatLeft, formatTokens, readout } from './register'
 
 const WINDOW = 1_000_000
+const CLOCK = 1_700_000_000_000
 
 function usage(tokens: number): SessionUsage {
   return {
@@ -33,6 +34,7 @@ function usage(tokens: number): SessionUsage {
         apiUsage: null,
       },
     },
+    promptCache: { isWarm: true, expiresAt: CLOCK + 300_000, ttl: '5m', recacheTokens: tokens },
   } as unknown as SessionUsage
 }
 
@@ -63,19 +65,36 @@ test('readout before the first response', () => {
       breakdownMax: null,
       costUsd: 1.234,
       costApprox: false,
+      cache: null,
     }),
   ).toBe('– · ~$1.23')
+})
+
+test('cache countdown', () => {
+  const c = { expiresAt: 300_000, ttl: '5m' as const, recacheTokens: 40_000 }
+  expect(formatLeft(299_001)).toBe('5:00')
+  expect(formatLeft(61_000)).toBe('1:01')
+  expect(formatLeft(3_600_000)).toBe('1h00')
+  expect(cacheLabel(null, 0)).toBeNull()
+  expect(cacheLabel({ ...c, expiresAt: null }, 0)).toBeNull()
+  expect(cacheLabel(c, 0)).toBe('cache 5:00')
+  expect(cacheLabel(c, 300_000)).toBe('cache cold')
+  expect(cacheColor(c, 0)).toBeUndefined()
+  expect(cacheColor(c, 250_000)).toBe('warning')
+  expect(cacheColor(c, 400_000)).toBe('error')
 })
 
 for (const surface of ['terminal', 'desktop'] as const) {
   test(`footer readout follows each turn (${surface})`, async ($, on) => {
     let tokens = 50_000
     const opened: string[] = []
-    on('session.usage', () => usage(tokens))
+    on('session.usage', () => ({ value: usage(tokens) }))
+    on('clock.now', () => ({ value: CLOCK }))
+    on('clock.every', () => ({ deny: 'no ticks in this test' }))
     on('session.measure', ($, e) => ({ changed: e.changed }))
     on('ui.open', ($, e) => {
       opened.push(e.id)
-      return { isPlaced: true }
+      return { value: { isPlaced: true } }
     })
 
     const measure = () =>
@@ -89,6 +108,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       props: { modes: ['focus'] },
     })
     expect((await ui.find({ key: 'context-meter-open' }))?.text).toBe('50k')
+    expect((await ui.find({ key: 'context-meter-cache' }))?.text).toBe('· cache 5:00')
 
     tokens = 420_000
     await measure()
